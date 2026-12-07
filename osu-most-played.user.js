@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.5.2
+// @version      1.5.3
 // @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with yesterday's playcounts (full UTC day) from stats.osuck.net
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -221,7 +221,7 @@
     };
   }
 
-  // ▲3 / ▼2 / NEW / =3d (same rank for 3 days). Also reports the first missing day needed for a streak.
+  // ▲3 / ▼2 / NEW / – (same rank; the tooltip says for how many days). Also reports the first missing day needed for a streak.
   function deltaHtml(id, rank, rankOn, need) {
     const prev = rankOn(1);
     if (!prev) return '';
@@ -241,9 +241,8 @@
       if (r.get(id) !== rank) { complete = true; break; }
       days++;
     }
-    const label = complete && days >= MAX_STREAK ? `${MAX_STREAK}d+` : `${days}d`;
     const title = `Same rank (#${rank + 1}) for ${complete ? '' : 'at least '}${days >= MAX_STREAK ? MAX_STREAK + '+' : days} days`;
-    return `<span class="osm-delta osm-same" title="${title}">=${label}</span>`;
+    return `<span class="osm-delta osm-same" title="${title}">–</span>`;
   }
 
   function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0, delta = '' }) {
