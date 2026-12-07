@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.5.1
+// @version      1.5.2
 // @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with yesterday's playcounts (full UTC day) from stats.osuck.net
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -295,8 +295,8 @@
   }
 
   // ---------- Home page integration ----------
-  let view = GM_getValue('view', 'plays');
-  if (!VIEWS.some((v) => v.id === view)) view = 'plays';
+  // always opens on "most played" (the last choice is not remembered)
+  let view = 'plays';
   let expanded = false;
 
   function injectStyle() {
@@ -436,7 +436,6 @@
       if (!b) return;
       e.preventDefault();
       view = b.dataset.view;
-      GM_setValue('view', view);
       render(root);
     });
 
