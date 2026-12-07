@@ -1,14 +1,15 @@
 // ==UserScript==
-// @name         osu! Most Played / Top Mappers (home)
+// @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.2.0
-// @description  Ajoute un toggle Popular / Most played / Mappers dans le bloc "Popular Beatmaps" de la home osu!, avec les playcounts du jour de stats.osuck.net
+// @version      1.3.0
+// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with daily playcounts from stats.osuck.net
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @connect      stats.osuck.net
 // @run-at       document-idle
+// @noframes
 // @homepageURL  https://github.com/Sotarks/osu-most-played
 // @supportURL   https://github.com/Sotarks/osu-most-played/issues
 // @updateURL    https://raw.githubusercontent.com/Sotarks/osu-most-played/main/osu-most-played.user.js
@@ -19,13 +20,13 @@
   'use strict';
 
   // ---------- Config ----------
-  const STATUSES = ['ranked'];            // ajoute 'loved' pour fusionner les loved (attention : 2x plus de requêtes)
-  const SHOW = 5;                         // nombre de lignes affichées
-  const CACHE_MS = 60 * 60 * 1000;        // 1h de cache par requête
+  const STATUSES = ['ranked'];            // add 'loved' to merge loved maps (doubles the number of requests)
+  const SHOW = 5;                         // number of rows shown
+  const CACHE_MS = 60 * 60 * 1000;        // cache each request for 1 hour
   const BASE = 'https://stats.osuck.net/beatmaps';
-  const TITLE = 'Beatmaps & Mappers';     // remplace "Popular Beatmaps"
+  const TITLE = 'Beatmaps & Mappers';     // replaces "Popular Beatmaps"
 
-  // ruleset osu-web -> modes osuck (mania est découpé en 3 côté osuck)
+  // osu-web ruleset -> osuck modes (osuck splits mania into 3 lists)
   const RULESET_MODES = {
     osu: ['osu'],
     taiko: ['taiko'],
@@ -38,6 +39,8 @@
     { id: 'plays', label: 'Most played' },
     { id: 'mappers', label: 'Mappers' },
   ];
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ---------- Fetch + parse osuck ----------
   function gmGet(url) {
@@ -53,13 +56,13 @@
     });
   }
 
-  // La page embarque `var ddd = \`...\`` : sections séparées par |;|, lignes par |:|, champs par |.|
+  // The page embeds `var ddd = \`...\``: sections split by |;|, rows by |:|, fields by |.|
   function parseOsuck(html) {
     const m = html.match(/var ddd = `([\s\S]*?)`/);
-    if (!m) throw new Error('format osuck inattendu');
+    if (!m) throw new Error('unexpected osuck format');
     const sections = m[1].split('|;|').map((s) => s.split('|:|').map((r) => r.split('|.|')));
     const i = sections.findIndex((rows) => rows[0].length === 6 && rows[0][1].includes(' - '));
-    if (i < 0) throw new Error('liste de maps introuvable');
+    if (i < 0) throw new Error('beatmap list not found');
     const maps = sections[i].map((r) => ({ id: +r[0], title: r[1], creator: r[2], plays: +r[3] }));
     const next = sections[i + 1] || [];
     const mappers = next[0] && next[0].length === 4
@@ -68,30 +71,46 @@
     return { maps, mappers };
   }
 
-  async function fetchOne(mode, status) {
+  // in-flight requests, so the same page is never fetched twice at the same time
+  const inflight = new Map();
+
+  function isFresh(key) {
+    const cached = GM_getValue(key, null);
+    return !!cached && Date.now() - cached.t < CACHE_MS;
+  }
+
+  function fetchOne(mode, status) {
     const key = `osuck:${mode}:${status}`;
     const cached = GM_getValue(key, null);
-    if (cached && Date.now() - cached.t < CACHE_MS) return cached.d;
+    if (cached && Date.now() - cached.t < CACHE_MS) return Promise.resolve(cached.d);
+    if (inflight.has(key)) return inflight.get(key);
+
     const params = new URLSearchParams();
     if (mode !== 'osu') params.set('m', mode);
     if (status !== 'ranked') params.set('s', status);
     const qs = params.toString();
     const url = BASE + (qs ? '?' + qs : '');
-    let d;
-    try {
-      d = parseOsuck(await gmGet(url));
-    } catch (e) {
-      // osuck renvoie 429 si on enchaîne trop de requêtes : on attend puis on réessaie une fois
-      await new Promise((r) => setTimeout(r, /429/.test(e.message) ? 8000 : 1500));
+
+    const p = (async () => {
+      let d;
       try {
         d = parseOsuck(await gmGet(url));
-      } catch (e2) {
-        if (cached) return cached.d; // cache périmé plutôt que rien
-        throw e2;
+      } catch (e) {
+        // osuck answers 429 when requests come too fast: wait and retry once
+        await sleep(/429/.test(e.message) ? 8000 : 1500);
+        try {
+          d = parseOsuck(await gmGet(url));
+        } catch (e2) {
+          if (cached) return cached.d; // stale cache is better than nothing
+          throw e2;
+        }
       }
-    }
-    GM_setValue(key, { t: Date.now(), d });
-    return d;
+      GM_setValue(key, { t: Date.now(), d });
+      return d;
+    })().finally(() => inflight.delete(key));
+
+    inflight.set(key, p);
+    return p;
   }
 
   function mergeBy(lists, keyFn, combine) {
@@ -104,15 +123,16 @@
   }
 
   async function getData(ruleset) {
-    // séquentiel pour ne pas spammer stats.osuck.net
+    // sequential, to stay under osuck's rate limit
     const results = [];
     let lastErr = null;
     for (const mode of RULESET_MODES[ruleset] || ['osu'])
       for (const status of STATUSES) {
+        const fresh = isFresh(`osuck:${mode}:${status}`);
         try { results.push(await fetchOne(mode, status)); } catch (e) { lastErr = e; }
-        await new Promise((r) => setTimeout(r, 300));
+        if (!fresh) await sleep(300);
       }
-    if (!results.length) throw lastErr || new Error('aucune donnée');
+    if (!results.length) throw lastErr || new Error('no data');
     return {
       maps: mergeBy(results.map((r) => r.maps), (x) => x.id, (a, b) => ({ ...a, plays: a.plays + b.plays })),
       mappers: mergeBy(results.map((r) => r.mappers), (x) => x.id,
@@ -120,9 +140,9 @@
     };
   }
 
-  // ---------- Rendu ----------
+  // ---------- Rendering ----------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const fmt = (n) => n.toLocaleString();
+  const fmt = (n) => n.toLocaleString('en-US');
 
   function splitTitle(full) {
     const i = full.indexOf(' - ');
@@ -173,7 +193,7 @@
     })).join('');
   }
 
-  // ---------- Intégration dans la home ----------
+  // ---------- Home page integration ----------
   let view = GM_getValue('view', 'plays');
   if (!VIEWS.some((v) => v.id === view)) view = 'plays';
 
@@ -217,17 +237,17 @@
     const modes = RULESET_MODES[ruleset] || ['osu'];
     const moreUrl = BASE + (view === 'mappers' ? '?t=mappers' : '') +
       (modes[0] !== 'osu' ? (view === 'mappers' ? '&' : '?') + 'm=' + modes[0] : '');
-    panel.innerHTML = '<div class="osm-msg">Chargement…</div>';
+    panel.innerHTML = '<div class="osm-msg">Loading…</div>';
     try {
       const data = await getData(ruleset);
       if (token !== renderToken) return;
       const html = view === 'mappers' ? renderMappers(data.mappers) : renderMaps(data.maps);
-      panel.innerHTML = (html || '<div class="osm-msg">Aucune donnée.</div>') +
+      panel.innerHTML = (html || '<div class="osm-msg">No data.</div>') +
         `<div class="osm-footer"><a href="${moreUrl}" target="_blank" rel="noopener">see more</a>` +
         `<span>daily (UTC) · stats.osuck.net</span></div>`;
     } catch (e) {
       if (token !== renderToken) return;
-      panel.innerHTML = `<div class="osm-msg">stats.osuck.net indisponible (${esc(e.message)})</div>`;
+      panel.innerHTML = `<div class="osm-msg">stats.osuck.net unavailable (${esc(e.message)})</div>`;
     }
   }
 
@@ -238,11 +258,11 @@
     injectStyle();
 
     const header = root.querySelector('.user-home__beatmap-list-header');
-    // renomme le titre (le seul nœud texte non vide du h3)
+    // rename the title (the only non-empty text node of the h3)
     const titleNode = [...header.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim());
     if (titleNode) titleNode.textContent = ' ' + TITLE + ' ';
 
-    // boutons sur leur propre ligne, sous le titre
+    // toggle buttons on their own line, under the title
     const toggle = document.createElement('div');
     toggle.className = 'osm-toggle';
     toggle.innerHTML = VIEWS.map((v) => `<button type="button" data-view="${v.id}">${v.label}</button>`).join('');
@@ -260,7 +280,7 @@
     panel.className = 'user-home__beatmapsets osm-panel';
     toggle.after(panel);
 
-    // re-render quand on change de mode via les icônes natives (après leur handler)
+    // re-render when the native ruleset icons are clicked (after their own handler)
     root.addEventListener('click', (e) => {
       if (e.target.closest('.js-popular-beatmapsets-ruleset') && view !== 'popular') setTimeout(() => render(root), 0);
     });
@@ -268,8 +288,17 @@
     render(root);
   }
 
-  // osu-web utilise Turbolinks : on surveille les changements de page
-  setup();
-  document.addEventListener('turbolinks:load', setup);
-  new MutationObserver(() => setup()).observe(document.body, { childList: true, subtree: true });
+  // osu-web navigates with Turbolinks (no full reload), so the script stays loaded on every page.
+  // Only do work on /home, and at most once per frame.
+  const isHome = () => /^\/(home\/?)?$/.test(location.pathname);
+  let scheduled = false;
+  function check() {
+    if (scheduled || !isHome()) return;
+    scheduled = true;
+    requestAnimationFrame(() => { scheduled = false; setup(); });
+  }
+
+  check();
+  document.addEventListener('turbolinks:load', check);
+  new MutationObserver(check).observe(document.body, { childList: true, subtree: true });
 })();
