@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.4.0
-// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with daily playcounts from stats.osuck.net
+// @version      1.5.0
+// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with yesterday's playcounts (full UTC day) from stats.osuck.net
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -44,7 +44,10 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // osuck's "day" (same rule as its own site: the new day starts at 08:20 UTC)
+  // osuck's current day (same rule as its own site: switches at 08:20 UTC).
+  // We show the last complete day (offset -1) and compare it with the day before (offset -2).
+  const SHOWN_DAY = -1;
+  const PREV_DAY = -2;
   function osuckDay(offsetDays = 0) {
     const n = new Date();
     if (n.getUTCHours() < 8 || (n.getUTCHours() === 8 && n.getUTCMinutes() <= 20)) n.setUTCDate(n.getUTCDate() - 1);
@@ -87,7 +90,7 @@
     return { maps, mappers };
   }
 
-  // A "source" is one osuck list (mode + status). `prev` = the previous day, used for rank changes.
+  // A "source" is one osuck list (mode + status). `prev` = the day before, used for rank changes.
   function sources(ruleset) {
     const out = [];
     for (const mode of RULESET_MODES[ruleset] || ['osu'])
@@ -98,8 +101,8 @@
 
   function isFresh(src, prev) {
     const c = GM_getValue(keyOf(src, prev), null);
-    if (!c || c.day !== osuckDay(prev ? -1 : 0)) return false;
-    return prev || Date.now() - c.t < CACHE_MS; // previous day doesn't change anymore
+    if (!c || c.day !== osuckDay(prev ? PREV_DAY : SHOWN_DAY)) return false;
+    return prev || Date.now() - c.t < CACHE_MS; // the day before doesn't change anymore
   }
 
   // in-flight requests, so the same page is never fetched twice at the same time
@@ -111,7 +114,7 @@
     if (isFresh(src, prev)) return Promise.resolve(cached.d);
     if (inflight.has(key)) return inflight.get(key);
 
-    const day = osuckDay(prev ? -1 : 0);
+    const day = osuckDay(prev ? PREV_DAY : SHOWN_DAY);
     const params = new URLSearchParams();
     if (src.mode !== 'osu') params.set('m', src.mode);
     if (src.status !== 'ranked') params.set('s', src.status);
@@ -167,12 +170,12 @@
   const allFresh = (ruleset, prev = false) => sources(ruleset).every((s) => isFresh(s, prev));
 
   // cached data available right now, without any request (null if something is missing).
-  // Today's data may be expired (shown while refreshing); the previous day must be the right day.
+  // The shown day may be outdated (displayed while refreshing); the day before must be the right day.
   function peekData(ruleset, prev = false) {
     const results = [];
     for (const src of sources(ruleset)) {
       const c = GM_getValue(keyOf(src, prev), null);
-      if (!c || (prev && c.day !== osuckDay(-1))) return null;
+      if (!c || (prev && c.day !== osuckDay(PREV_DAY))) return null;
       results.push(c.d);
     }
     return merge(results);
@@ -187,15 +190,15 @@
     return i < 0 ? { artist: '', title: full } : { artist: full.slice(0, i), title: full.slice(i + 3) };
   }
 
-  // rank change vs the previous day: ▲3 / ▼2 / NEW / –
+  // rank change vs the day before: ▲3 / ▼2 / NEW / –
   function deltaHtml(id, rank, prevRanks) {
     if (!prevRanks) return '';
     const p = prevRanks.get(id);
-    if (p === undefined) return '<span class="osm-delta osm-new" title="Not in yesterday\'s top">NEW</span>';
+    if (p === undefined) return '<span class="osm-delta osm-new" title="Not in the previous day\'s top">NEW</span>';
     const d = p - rank;
-    if (d > 0) return `<span class="osm-delta osm-up" title="Yesterday: #${p + 1}">▲${d}</span>`;
-    if (d < 0) return `<span class="osm-delta osm-down" title="Yesterday: #${p + 1}">▼${-d}</span>`;
-    return '<span class="osm-delta osm-same" title="Same rank as yesterday">–</span>';
+    if (d > 0) return `<span class="osm-delta osm-up" title="Day before: #${p + 1}">▲${d}</span>`;
+    if (d < 0) return `<span class="osm-delta osm-down" title="Day before: #${p + 1}">▼${-d}</span>`;
+    return '<span class="osm-delta osm-same" title="Same rank as the day before">–</span>';
   }
 
   const ranksOf = (list) => (list ? new Map(list.map((x, i) => [x.id, i])) : null);
@@ -304,9 +307,10 @@
     const creditUrl = BASE + '?' + new URLSearchParams({
       ...(view === 'mappers' ? { t: 'mappers' } : {}),
       ...(mode !== 'osu' ? { m: mode } : {}),
+      d: osuckDay(SHOWN_DAY),
     }).toString();
 
-    // draw from cache; returns false if today's data isn't cached yet
+    // draw from cache; returns false if the shown day isn't cached yet
     const show = () => {
       const data = peekData(ruleset);
       if (!data) return false;
@@ -322,7 +326,7 @@
       panel.innerHTML = (html || '<div class="osm-msg">No data.</div>') +
         `<div class="osm-footer">${more}` +
         `<a class="osm-credit" href="${creditUrl}" target="_blank" rel="noopener" title="Data by ck (osuck.net)">` +
-        `today (UTC) · stats.osuck.net<span class="fas fa-external-link-alt"></span></a></div>`;
+        `yesterday (UTC) · stats.osuck.net<span class="fas fa-external-link-alt"></span></a></div>`;
       return true;
     };
 
@@ -340,7 +344,7 @@
         return;
       }
     }
-    // previous day (for ▲▼), fetched once per day, after today's data
+    // day before (for ▲▼), fetched once per day, after the shown day
     if (!allFresh(ruleset, true)) {
       try {
         await getData(ruleset, true);
