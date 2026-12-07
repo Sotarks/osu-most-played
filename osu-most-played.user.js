@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.5.0
+// @version      1.5.1
 // @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with yesterday's playcounts (full UTC day) from stats.osuck.net
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -97,7 +97,8 @@
       for (const status of STATUSES) out.push({ mode, status });
     return out;
   }
-  const keyOf = (src, prev) => `osuck:${src.mode}:${src.status}${prev ? ':prev' : ''}`;
+  // cache format version in the key: data cached by older versions is simply ignored
+  const keyOf = (src, prev) => `osuck2:${src.mode}:${src.status}${prev ? ':prev' : ''}`;
 
   function isFresh(src, prev) {
     const c = GM_getValue(keyOf(src, prev), null);
@@ -183,7 +184,7 @@
 
   // ---------- Rendering ----------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const fmt = (n) => n.toLocaleString('en-US');
+  const fmt = (n) => (+n || 0).toLocaleString('en-US');
 
   function splitTitle(full) {
     const i = full.indexOf(' - ');
