@@ -27,8 +27,8 @@
   const SHOW_EXPANDED = 20;               // rows shown after "show more"
   const CACHE_MS = 60 * 60 * 1000;        // the shown day is re-checked every hour
   const MIN_GAP_MS = 1000;                // at least 1s between two requests to osuck (it answers 429 to bursts)
-  const MAX_STREAK = 7;                   // "same rank for N days": look back at most this many days
-  const KEEP_DAYS = 14;                   // cached days older than this are deleted
+  const MAX_STREAK = 30;                  // "same rank for N days": look back at most this many days (loaded on hover only)
+  const KEEP_DAYS = MAX_STREAK + 2;       // cached days older than this are deleted
   const BASE = 'https://stats.osuck.net/beatmaps';
   const TITLE = 'Beatmaps & Mappers';     // replaces "Popular Beatmaps"
 
@@ -221,8 +221,8 @@
     };
   }
 
-  // ▲3 / ▼2 / NEW / – (same rank; the tooltip says for how many days). Also reports the first missing day needed for a streak.
-  function deltaHtml(id, rank, rankOn, need) {
+  // ▲3 / ▼2 / NEW / – (same rank; hovering the dash tells for how many days)
+  function deltaHtml(id, rank, rankOn) {
     const prev = rankOn(1);
     if (!prev) return '';
     const p = prev.get(id);
@@ -231,18 +231,60 @@
     if (d > 0) return `<span class="osm-delta osm-up" title="Day before: #${p + 1}">▲${d}</span>`;
     if (d < 0) return `<span class="osm-delta osm-down" title="Day before: #${p + 1}">▼${-d}</span>`;
 
-    // same rank: count how many days it has been #rank
-    let days = 2;
-    let complete = false;
-    for (let k = 2; ; k++) {
-      if (days >= MAX_STREAK) { complete = true; break; }
+    return `<span class="osm-delta osm-same" data-id="${id}" data-rank="${rank}">–</span>`;
+  }
+
+  // How many days an entry has kept the same rank, from cached days only.
+  // needK = offset of the first missing day if more history is needed, else null.
+  function streak(ruleset, kind, id, rank) {
+    const rankOn = makeHistory(ruleset, kind);
+    let days = 1;
+    for (let k = 1; days < MAX_STREAK; k++) {
       const r = rankOn(k);
-      if (!r) { need.k = Math.min(need.k, k); break; } // not cached yet: fetched afterwards
-      if (r.get(id) !== rank) { complete = true; break; }
+      if (!r) return { days, needK: k };
+      if (r.get(id) !== rank) break;
       days++;
     }
-    const title = `Same rank (#${rank + 1}) for ${complete ? '' : 'at least '}${days >= MAX_STREAK ? MAX_STREAK + '+' : days} days`;
-    return `<span class="osm-delta osm-same" title="${title}">–</span>`;
+    return { days, needK: null };
+  }
+
+  // Tooltip of the dash. Loads older days silently, one by one, only while the dash is hovered.
+  let tip = null;
+  let hovered = null;
+  function tipText(s, rank, loading) {
+    const n = s.days >= MAX_STREAK ? `${MAX_STREAK}+` : s.days;
+    const unit = s.days === 1 ? 'day' : 'days';
+    return `Same rank (#${rank + 1}) for ${s.needK !== null ? 'at least ' : ''}${n} ${unit}${loading ? '…' : ''}`;
+  }
+  function placeTip(el) {
+    const r = el.getBoundingClientRect();
+    tip.style.left = `${r.left + r.width / 2}px`;
+    tip.style.top = `${r.top - 6}px`;
+  }
+  async function onDashHover(el, panel) {
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.className = 'osm-tip';
+      document.body.appendChild(tip);
+    }
+    hovered = el;
+    const { ruleset, kind } = panel.dataset;
+    const id = +el.dataset.id;
+    const rank = +el.dataset.rank;
+    let s = streak(ruleset, kind, id, rank);
+    tip.textContent = tipText(s, rank, s.needK !== null);
+    tip.hidden = false;
+    placeTip(el);
+    while (s.needK !== null && hovered === el) {
+      try { await getDay(ruleset, back(s.needK)); } catch (e) { break; } // stays "at least N days"
+      s = streak(ruleset, kind, id, rank);
+      if (hovered === el) tip.textContent = tipText(s, rank, s.needK !== null);
+    }
+    if (hovered === el) tip.textContent = tipText(s, rank, false);
+  }
+  function onDashLeave() {
+    hovered = null;
+    if (tip) tip.hidden = true;
   }
 
   function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0, delta = '' }) {
@@ -265,7 +307,7 @@
       </a>`;
   }
 
-  function renderMaps(maps, n, rankOn, need) {
+  function renderMaps(maps, n, rankOn) {
     return maps.slice(0, n).map((m, i) => {
       const { artist, title } = splitTitle(m.title);
       const c = `https://assets.ppy.sh/beatmaps/${m.id}/covers/list`;
@@ -276,12 +318,12 @@
         sub: artist,
         by: `by <span>${esc(m.creator)}</span>`,
         count: m.plays,
-        delta: deltaHtml(m.id, i, rankOn, need),
+        delta: deltaHtml(m.id, i, rankOn),
       });
     }).join('');
   }
 
-  function renderMappers(mappers, n, rankOn, need) {
+  function renderMappers(mappers, n, rankOn) {
     return mappers.slice(0, n).map((u, i) => card({
       href: `/users/${u.id}`,
       cover: `https://a.ppy.sh/${u.id}`, coverClass: 'osm-avatar', coverId: u.id,
@@ -289,7 +331,7 @@
       sub: `#${i + 1}`,
       by: `<span>${fmt(u.diffs)} diffs</span>`,
       count: u.plays,
-      delta: deltaHtml(u.id, i, rankOn, need),
+      delta: deltaHtml(u.id, i, rankOn),
     })).join('');
   }
 
@@ -320,6 +362,10 @@
       .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; }
       .osm-credit:hover { opacity:1; }
       .osm-credit .fas { font-size:9px; margin-left:3px; }
+      .osm-same { cursor:default; }
+      .osm-tip { position:fixed; z-index:10000; transform:translate(-50%,-100%); pointer-events:none; white-space:nowrap;
+        padding:4px 8px; border-radius:6px; font-size:11px; background:hsl(var(--hsl-b6, 333 18% 10%)); color:#fff;
+        box-shadow:0 2px 8px rgba(0,0,0,.4); }
     `;
     document.head.appendChild(st);
   }
@@ -351,18 +397,19 @@
       d: day,
     }).toString();
 
-    // draw from cache. Returns null if the shown day isn't cached yet,
-    // else the oldest day offset still needed to finish the "same rank" streaks (Infinity if none).
+    // draw from cache; returns false if the shown day isn't cached yet
     const show = () => {
       const data = peekDay(ruleset, day);
-      if (!data) return null;
+      if (!data) return false;
       const kind = view === 'mappers' ? 'mappers' : 'maps';
       const rankOn = makeHistory(ruleset, kind);
-      const need = { k: Infinity };
+      panel.dataset.ruleset = ruleset;
+      panel.dataset.kind = kind;
+      onDashLeave(); // the hovered dash is about to be replaced
       const n = expanded ? SHOW_EXPANDED : SHOW;
       const html = kind === 'mappers'
-        ? renderMappers(data.mappers, n, rankOn, need)
-        : renderMaps(data.maps, n, rankOn, need);
+        ? renderMappers(data.mappers, n, rankOn)
+        : renderMaps(data.maps, n, rankOn);
       const more = data[kind].length > SHOW
         ? `<button type="button" class="osm-more">${expanded ? 'show less' : 'show more'}</button>`
         : '<span></span>';
@@ -371,19 +418,18 @@
         `<a class="osm-credit" href="${creditUrl}" target="_blank" rel="noopener" ` +
         `title="Playcounts of ${prettyDay(day)} (full UTC day), from stats.osuck.net by ck">` +
         `${prettyDay(day)} · data by osuck<span class="fas fa-external-link-alt"></span></a></div>`;
-      return need.k;
+      return true;
     };
 
     // stale-while-revalidate: show whatever is cached immediately, refresh in the background if expired
-    let need = show();
-    const hadCache = need !== null;
+    const hadCache = show();
     if (!hadCache) panel.innerHTML = '<div class="osm-msg">Loading…</div>';
 
     try {
       if (!dayFresh(ruleset, day)) {
         await getDay(ruleset, day);
         if (token !== renderToken) return;
-        need = show();
+        show();
       }
     } catch (e) {
       if (token === renderToken && !hadCache)
@@ -391,18 +437,12 @@
       return;
     }
 
-    // older days, fetched only when needed (day before for ▲▼, then further back for "same rank" streaks).
+    // day before, for ▲▼. Older days (for "same rank for N days") are only loaded when a dash is hovered.
     // Finished days never change, so each one is downloaded once and kept for KEEP_DAYS.
     try {
       if (!dayFresh(ruleset, back(1))) {
         await getDay(ruleset, back(1));
-        if (token !== renderToken) return;
-        need = show();
-      }
-      while (need !== null && need < MAX_STREAK) {
-        await getDay(ruleset, back(need));
-        if (token !== renderToken) return;
-        need = show();
+        if (token === renderToken) show();
       }
     } catch (e) { /* rank changes are optional */ }
   }
@@ -441,6 +481,14 @@
     const panel = document.createElement('div');
     panel.className = 'user-home__beatmapsets osm-panel';
     toggle.after(panel);
+    panel.addEventListener('mouseover', (e) => {
+      const dash = e.target.closest('.osm-same');
+      if (dash && dash !== hovered) onDashHover(dash, panel);
+    });
+    panel.addEventListener('mouseout', (e) => {
+      const dash = e.target.closest('.osm-same');
+      if (dash && !dash.contains(e.relatedTarget)) onDashLeave();
+    });
     panel.addEventListener('click', (e) => {
       if (!e.target.closest('.osm-more')) return;
       e.preventDefault();
