@@ -1,6 +1,6 @@
-# osu-most-played
+# osu!web - BetterMapsData
 
-Adds most played beatmaps and top mappers to the osu! home page.
+Replaces the osu! home "Popular Beatmaps" with the most played maps and top mappers (data by stats.osuck.net).
 
 <img src="https://raw.githubusercontent.com/Sotarks/osu-most-played/main/screenshots/playcount.png" width="330"> <img src="https://raw.githubusercontent.com/Sotarks/osu-most-played/main/screenshots/mappers.png" width="330">
 
