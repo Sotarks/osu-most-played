@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.5.3
-// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with yesterday's playcounts (full UTC day) from stats.osuck.net
+// @version      1.6.0
+// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with playcounts from stats.osuck.net (yesterday by default; click the date to see today)
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -22,59 +22,44 @@
   'use strict';
 
   // ---------- Config ----------
-  const STATUSES = ['ranked'];            // add 'loved' to merge loved maps (doubles the number of requests)
   const SHOW = 5;                         // rows shown by default
-  const SHOW_EXPANDED = 20;               // rows shown after "show more"
+  const SHOW_MORE = 20;                   // rows shown after the 1st "see more" click
   const CACHE_MS = 60 * 60 * 1000;        // the shown day is re-checked every hour
-  const MIN_GAP_MS = 1000;                // at least 1s between two requests to osuck (it answers 429 to bursts)
-  const MAX_STREAK = 30;                  // "same rank for N days": look back at most this many days (loaded on hover only)
-  const KEEP_DAYS = MAX_STREAK + 2;       // cached days older than this are deleted
-  const BASE = 'https://stats.osuck.net/beatmaps';
+  const MIN_GAP_MS = 1000;                // at least 1s between two requests to the API (it answers 429 to bursts)
+  const BASE = 'https://stats.osuck.net/3280cd38-d1e1-4a9a-9037-a25cf48be852';
+  const OSUCK_URL = 'https://stats.osuck.net/beatmaps#table'; // "show more" opens the full list here
   const TITLE = 'Beatmaps & Mappers';     // replaces "Popular Beatmaps"
 
-  // osu-web ruleset -> osuck modes (osuck splits mania into 3 lists)
+  // osu-web ruleset -> API mode (API modes: 'osu' | 'catch' | 'mania' | 'taiko')
   const RULESET_MODES = {
-    osu: ['osu'],
-    taiko: ['taiko'],
-    fruits: ['catch'],
-    mania: ['mania', 'mania4k', 'mania7k'],
+    osu: 'osu',
+    taiko: 'taiko',
+    fruits: 'catch',
+    mania: 'mania',
   };
 
   const VIEWS = [
-    { id: 'popular', label: 'popular' },
-    { id: 'plays', label: 'most played' },
+    { id: 'popular', label: 'favourites' },
+    { id: 'plays', label: 'playcount' },
     { id: 'mappers', label: 'mappers' },
   ];
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ---------- Days ----------
-  // osuck's current day switches at 08:20 UTC (same rule as its own site).
-  // We show the last complete day: back(0) = shown day, back(1) = the day before, etc.
-  function osuckToday() {
-    const n = new Date();
-    if (n.getUTCHours() < 8 || (n.getUTCHours() === 8 && n.getUTCMinutes() <= 20)) n.setUTCDate(n.getUTCDate() - 1);
-    return n;
-  }
-  function back(k) {
-    const n = osuckToday();
-    n.setUTCDate(n.getUTCDate() - 1 - k);
-    return n.toISOString().slice(0, 10);
-  }
-  const shownDay = () => back(0);
-  const prettyDay = (day) => new Date(day + 'T00:00:00Z')
-    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-
-  // ---------- Fetch + parse osuck ----------
+  // ---------- Fetch + parse the API ----------
   let nextSlot = 0;
-  async function gmGet(url) {
+  async function apiPost(url) {
     const wait = nextSlot - Date.now();
     nextSlot = Math.max(Date.now(), nextSlot) + MIN_GAP_MS;
     if (wait > 0) await sleep(wait);
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
-        method: 'GET',
+        method: 'POST',
         url,
+        headers: {
+          'Content-Type': 'application/json',
+          'Referer': location.href,
+        },
         timeout: 20000,
         onload: (r) => (r.status === 200 ? resolve(r.responseText) : reject(new Error('HTTP ' + r.status))),
         onerror: () => reject(new Error('network error')),
@@ -83,74 +68,70 @@
     });
   }
 
-  // The page embeds `var ddd = \`...\``: sections split by |;|, rows by |:|, fields by |.|
-  // maps:    [beatmapset id, "artist - title", creator, plays, ?, featured artist (1/0)]
-  // mappers: [user id, name, diffs, plays]
-  function parseOsuck(html) {
-    const m = html.match(/var ddd = `([\s\S]*?)`/);
-    if (!m) throw new Error('unexpected osuck format');
-    const sections = m[1].split('|;|').map((s) => s.split('|:|').map((r) => r.split('|.|')));
-    const i = sections.findIndex((rows) => rows[0].length === 6 && rows[0][1].includes(' - '));
-    if (i < 0) throw new Error('beatmap list not found');
-    const maps = sections[i].map((r) => ({ id: +r[0], title: r[1], creator: r[2], plays: +r[3], fa: r[5] === '1' }));
-    const next = sections[i + 1] || [];
-    const mappers = next[0] && next[0].length === 4
-      ? next.map((r) => ({ id: +r[0], name: r[1], diffs: +r[2], plays: +r[3] }))
-      : [];
-    return { maps, mappers };
+  // The API answers JSON: an array of rows.
+  function parseData(type, rows) {
+    if (!Array.isArray(rows)) throw new Error('unexpected API format');
+    if (type === 'mappers')
+      return rows.map((r) => ({ id: +r[0], name: r[1], diffs: +r[2], plays: +r[3] }));
+    return rows.map((r) => ({ id: +r[0], title: r[1], creator: r[2], plays: +r[3] }));
   }
 
-  // ---------- Cache (one entry per osuck list and per day) ----------
-  // A "source" is one osuck list (mode + status). Key format: osuck3:<mode>:<status>:<YYYY-MM-DD>
-  const PREFIX = 'osuck3:';
-  function sources(ruleset) {
-    const out = [];
-    for (const mode of RULESET_MODES[ruleset] || ['osu'])
-      for (const status of STATUSES) out.push({ mode, status });
-    return out;
-  }
-  const keyOf = (src, day) => `${PREFIX}${src.mode}:${src.status}:${day}`;
+  // ---------- Cache (one entry per API mode and per day) ----------
+  // Key format: osuck4:<mode>:<type>:<today|yesterday>. Each entry also stores the real date it was
+  // fetched for, so a list cached before the day switch is never shown under the new day's name.
+  const PREFIX = 'osuck4:';
 
-  // older days never change; the shown day is re-checked every CACHE_MS
-  function isFresh(src, day) {
-    const c = GM_getValue(keyOf(src, day), null);
-    return !!c && (day !== shownDay() || Date.now() - c.t < CACHE_MS);
+  // real date behind "today"/"yesterday". osuck's day switches at 08:20 UTC (same rule as its site).
+  function dayStamp(day) {
+    const n = new Date();
+    if (n.getUTCHours() < 8 || (n.getUTCHours() === 8 && n.getUTCMinutes() <= 20)) n.setUTCDate(n.getUTCDate() - 1);
+    if (day === 'yesterday') n.setUTCDate(n.getUTCDate() - 1);
+    return n.toISOString().slice(0, 10);
+  }
+  function modeOf(ruleset) {
+    return RULESET_MODES[ruleset] || 'osu';
+  }
+  // the tab of the open view; only that tab is ever requested
+  const typeOf = (view) => (view === 'mappers' ? 'mappers' : 'plays');
+  const keyOf = (mode, type, day) => `${PREFIX}${mode}:${type}:${day}`;
+
+  function isFresh(mode, type, day) {
+    const c = GM_getValue(keyOf(mode, type, day), null);
+    return !!c && c.stamp === dayStamp(day) && Date.now() - c.t < CACHE_MS;
   }
 
-  // delete cache from older script versions and days we don't need anymore
+  // delete the legacy osuck cache and old date-based cache keys (the cache is
+  // now keyed by today/yesterday, not by date)
   function pruneCache() {
-    const oldest = back(KEEP_DAYS);
     for (const k of GM_listValues()) {
-      if (!k.startsWith('osuck')) continue;
-      const day = k.split(':').pop();
-      if (!k.startsWith(PREFIX) || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day < oldest) GM_deleteValue(k);
+      if (k.startsWith(PREFIX)) continue;
+      GM_deleteValue(k);
     }
   }
 
-  // in-flight requests, so the same page is never fetched twice at the same time
+  // in-flight requests, so the same list is never fetched twice at the same time
   const inflight = new Map();
 
-  function fetchOne(src, day) {
-    const key = keyOf(src, day);
-    if (isFresh(src, day)) return Promise.resolve(GM_getValue(key).d);
+  function fetchOne(mode, type, day) {
+    const key = keyOf(mode, type, day);
+    if (isFresh(mode, type, day)) return Promise.resolve(GM_getValue(key).d);
     if (inflight.has(key)) return inflight.get(key);
 
-    const params = new URLSearchParams();
-    if (src.mode !== 'osu') params.set('m', src.mode);
-    if (src.status !== 'ranked') params.set('s', src.status);
-    params.set('d', day);
+    const params = new URLSearchParams({ t: type, m: mode });
+    if (day === 'yesterday') params.set('d', 'yesterday');
     const url = BASE + '?' + params.toString();
+    const stamp = dayStamp(day);
 
     const p = (async () => {
       let d;
       try {
-        d = parseOsuck(await gmGet(url));
+        d = parseData(type, JSON.parse(await apiPost(url)));
       } catch (e) {
-        // osuck answers 429 when requests come too fast: wait and retry once
+        // the API answers 429 when requests come too fast: wait and retry once
         await sleep(/429/.test(e.message) ? 8000 : 1500);
-        d = parseOsuck(await gmGet(url));
+        d = parseData(type, JSON.parse(await apiPost(url)));
       }
-      GM_setValue(key, { t: Date.now(), d });
+      GM_setValue(key, { t: Date.now(), stamp, d });
       return d;
     })().finally(() => inflight.delete(key));
 
@@ -158,136 +139,29 @@
     return p;
   }
 
-  function mergeBy(lists, keyFn, combine) {
-    const map = new Map();
-    for (const item of lists.flat()) {
-      const k = keyFn(item);
-      map.set(k, map.has(k) ? combine(map.get(k), item) : { ...item });
-    }
-    return [...map.values()].sort((a, b) => b.plays - a.plays);
-  }
+  const typeFresh = (ruleset, day, type) => isFresh(modeOf(ruleset), type, day);
 
-  function merge(results) {
-    return {
-      maps: mergeBy(results.map((r) => r.maps), (x) => x.id,
-        (a, b) => ({ ...a, plays: a.plays + b.plays, fa: a.fa || b.fa })),
-      mappers: mergeBy(results.map((r) => r.mappers), (x) => x.id,
-        (a, b) => ({ ...a, plays: a.plays + b.plays, diffs: a.diffs + b.diffs })),
-    };
-  }
-
-  async function getDay(ruleset, day) {
-    // sequential (gmGet also spaces requests), to stay under osuck's rate limit
-    const results = [];
-    let lastErr = null;
-    for (const src of sources(ruleset)) {
-      try { results.push(await fetchOne(src, day)); } catch (e) { lastErr = e; }
-    }
-    if (!results.length) throw lastErr || new Error('no data');
-    return merge(results);
-  }
-
-  const dayFresh = (ruleset, day) => sources(ruleset).every((s) => isFresh(s, day));
-
-  // cached data of a day, available right now without any request (null if something is missing)
-  function peekDay(ruleset, day) {
-    const results = [];
-    for (const src of sources(ruleset)) {
-      const c = GM_getValue(keyOf(src, day), null);
-      if (!c) return null;
-      results.push(c.d);
-    }
-    return merge(results);
+  // cached data of a day/tab, available right now without any request
+  // (null if missing, or if it belongs to another date than the one shown now)
+  function peek(ruleset, day, type) {
+    const c = GM_getValue(keyOf(modeOf(ruleset), type, day), null);
+    return c && c.stamp === dayStamp(day) ? c.d : null;
   }
 
   // ---------- Rendering ----------
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = (n) => (+n || 0).toLocaleString('en-US');
 
+  // skeleton rows shown while a day is being loaded (nothing cached yet)
+  const skel = (n) => Array.from({ length: n }, () => '<div class="osm-skel"></div>').join('');
+  const sortRows = (rows) => [...rows].sort((a, b) => b.plays - a.plays);
+
   function splitTitle(full) {
     const i = full.indexOf(' - ');
     return i < 0 ? { artist: '', title: full } : { artist: full.slice(0, i), title: full.slice(i + 3) };
   }
 
-  // Rank history of the current list, from cached days. rankOn(k) = Map(id -> rank) on back(k), or null if not cached.
-  function makeHistory(ruleset, kind) {
-    const memo = new Map();
-    return (k) => {
-      if (!memo.has(k)) {
-        const data = peekDay(ruleset, back(k));
-        memo.set(k, data ? new Map(data[kind].map((x, i) => [x.id, i])) : null);
-      }
-      return memo.get(k);
-    };
-  }
-
-  // ▲3 / ▼2 / NEW / – (same rank; hovering the dash tells for how many days)
-  function deltaHtml(id, rank, rankOn) {
-    const prev = rankOn(1);
-    if (!prev) return '';
-    const p = prev.get(id);
-    if (p === undefined) return '<span class="osm-delta osm-new" title="Not in the previous day\'s top">NEW</span>';
-    const d = p - rank;
-    if (d > 0) return `<span class="osm-delta osm-up" title="Day before: #${p + 1}">▲${d}</span>`;
-    if (d < 0) return `<span class="osm-delta osm-down" title="Day before: #${p + 1}">▼${-d}</span>`;
-
-    return `<span class="osm-delta osm-same" data-id="${id}" data-rank="${rank}">–</span>`;
-  }
-
-  // How many days an entry has kept the same rank, from cached days only.
-  // needK = offset of the first missing day if more history is needed, else null.
-  function streak(ruleset, kind, id, rank) {
-    const rankOn = makeHistory(ruleset, kind);
-    let days = 1;
-    for (let k = 1; days < MAX_STREAK; k++) {
-      const r = rankOn(k);
-      if (!r) return { days, needK: k };
-      if (r.get(id) !== rank) break;
-      days++;
-    }
-    return { days, needK: null };
-  }
-
-  // Tooltip of the dash. Loads older days silently, one by one, only while the dash is hovered.
-  let tip = null;
-  let hovered = null;
-  function tipText(s, rank, loading) {
-    const n = s.days >= MAX_STREAK ? `${MAX_STREAK}+` : s.days;
-    const unit = s.days === 1 ? 'day' : 'days';
-    return `Same rank (#${rank + 1}) for ${s.needK !== null ? 'at least ' : ''}${n} ${unit}${loading ? '…' : ''}`;
-  }
-  function placeTip(el) {
-    const r = el.getBoundingClientRect();
-    tip.style.left = `${r.left + r.width / 2}px`;
-    tip.style.top = `${r.top - 6}px`;
-  }
-  async function onDashHover(el, panel) {
-    if (!tip) {
-      tip = document.createElement('div');
-      tip.className = 'osm-tip';
-      document.body.appendChild(tip);
-    }
-    hovered = el;
-    const { ruleset, kind } = panel.dataset;
-    const id = +el.dataset.id;
-    const rank = +el.dataset.rank;
-    let s = streak(ruleset, kind, id, rank);
-    tip.textContent = tipText(s, rank, s.needK !== null);
-    tip.hidden = false;
-    placeTip(el);
-    while (s.needK !== null && hovered === el) {
-      try { await getDay(ruleset, back(s.needK)); } catch (e) { break; } // stays "at least N days"
-      s = streak(ruleset, kind, id, rank);
-      if (hovered === el) tip.textContent = tipText(s, rank, s.needK !== null);
-    }
-    if (hovered === el) tip.textContent = tipText(s, rank, false);
-  }
-  function onDashLeave() {
-    hovered = null;
-    if (tip) tip.hidden = true;
-  }
-
-  function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0, delta = '' }) {
+  function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0 }) {
     const bg = `--bg-default: var(--bg-default-${coverId % 6}); --bg: url('${cover}'); --bg-2x: url('${cover2x || cover}');`;
     return `
       <a class="user-home-beatmapset" href="${href}">
@@ -300,30 +174,28 @@
           <div class="user-home-beatmapset__creator u-ellipsis-overflow">
             ${by}
             <span class="user-home-beatmapset__playcount"><span class="fas fa-play"></span> ${fmt(count)}</span>
-            ${delta}
           </div>
         </div>
         <div class="user-home-beatmapset__chevron"><i class="fas fa-chevron-right"></i></div>
       </a>`;
   }
 
-  function renderMaps(maps, n, rankOn) {
-    return maps.slice(0, n).map((m, i) => {
+  function renderMaps(maps, n) {
+    return maps.slice(0, n).map((m) => {
       const { artist, title } = splitTitle(m.title);
       const c = `https://assets.ppy.sh/beatmaps/${m.id}/covers/list`;
       return card({
         href: `/beatmapsets/${m.id}`,
         cover: `${c}.jpg`, cover2x: `${c}@2x.jpg`, coverId: m.id,
-        title: (m.fa ? '<span class="osm-fa" title="Featured Artist">FA</span>' : '') + esc(title),
+        title: esc(title),
         sub: artist,
         by: `by <span>${esc(m.creator)}</span>`,
         count: m.plays,
-        delta: deltaHtml(m.id, i, rankOn),
       });
     }).join('');
   }
 
-  function renderMappers(mappers, n, rankOn) {
+  function renderMappers(mappers, n) {
     return mappers.slice(0, n).map((u, i) => card({
       href: `/users/${u.id}`,
       cover: `https://a.ppy.sh/${u.id}`, coverClass: 'osm-avatar', coverId: u.id,
@@ -331,14 +203,16 @@
       sub: `#${i + 1}`,
       by: `<span>${fmt(u.diffs)} diffs</span>`,
       count: u.plays,
-      delta: deltaHtml(u.id, i, rankOn),
     })).join('');
   }
 
   // ---------- Home page integration ----------
-  // always opens on "most played" (the last choice is not remembered)
+  // always opens on "playcount" (the last choice is not remembered)
   let view = 'plays';
-  let expanded = false;
+  // footer date state: true = yesterday (default, full UTC day), false = today; click the date to switch
+  let dayFlip = true;
+  // "see more" stage per view: 1st click shows 20 rows, 2nd opens the full list
+  const expanded = {};
 
   function injectStyle() {
     if (document.getElementById('osm-style')) return;
@@ -352,20 +226,15 @@
       .osm-hide-native .js-popular-beatmapsets-panel, .osm-panel[hidden] { display:none !important; }
       .osm-panel .beatmapset-cover.osm-avatar { background-size:cover; background-position:center; }
       .osm-panel .osm-msg { padding:10px 0; opacity:.7; }
-      .osm-fa { display:inline-block; margin-right:4px; padding:0 4px; border-radius:4px; font-size:10px; line-height:14px;
-        vertical-align:middle; background:#7ad0f5; color:#10232b; font-weight:700; }
-      .osm-delta { margin-left:6px; font-size:10px; font-weight:700; }
-      .osm-up { color:#8fe86b; } .osm-down { color:#ff7a7a; } .osm-new { color:#ffd966; } .osm-same { opacity:.45; }
+      .osm-skel { height:60px; margin:6px 0; border-radius:8px;
+        background:hsl(var(--hsl-b4, 333 18% 20%)); animation:osm-pulse 1.2s ease-in-out infinite; }
+      @keyframes osm-pulse { 50% { opacity:.4; } }
       .osm-footer { display:flex; justify-content:space-between; align-items:center; gap:8px; }
       .osm-more { border:0; background:none; padding:0; cursor:pointer; color:hsl(var(--hsl-l1, 200 100% 70%)); font:inherit; }
+      .osm-more .fas { font-size:9px; margin-left:3px; }
       .osm-more:hover { text-decoration:underline; }
-      .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; }
+      .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; cursor:pointer; }
       .osm-credit:hover { opacity:1; }
-      .osm-credit .fas { font-size:9px; margin-left:3px; }
-      .osm-same { cursor:default; }
-      .osm-tip { position:fixed; z-index:10000; transform:translate(-50%,-100%); pointer-events:none; white-space:nowrap;
-        padding:4px 8px; border-radius:6px; font-size:11px; background:hsl(var(--hsl-b6, 333 18% 10%)); color:#fff;
-        box-shadow:0 2px 8px rgba(0,0,0,.4); }
     `;
     document.head.appendChild(st);
   }
@@ -389,68 +258,52 @@
 
     const token = ++renderToken;
     const ruleset = activeRuleset(root);
-    const day = shownDay();
-    const mode = (RULESET_MODES[ruleset] || ['osu'])[0];
-    const creditUrl = BASE + '?' + new URLSearchParams({
-      ...(view === 'mappers' ? { t: 'mappers' } : {}),
-      ...(mode !== 'osu' ? { m: mode } : {}),
-      d: day,
-    }).toString();
+    const day = dayFlip ? 'yesterday' : 'today';
+    const type = typeOf(view);
+    const n = expanded[view] ? SHOW_MORE : SHOW;   // amount of visible items
 
-    // draw from cache; returns false if the shown day isn't cached yet
+    // draw from cache; returns false if the shown tab isn't cached yet
     const show = () => {
-      const data = peekDay(ruleset, day);
-      if (!data) return false;
-      const kind = view === 'mappers' ? 'mappers' : 'maps';
-      const rankOn = makeHistory(ruleset, kind);
-      panel.dataset.ruleset = ruleset;
-      panel.dataset.kind = kind;
-      onDashLeave(); // the hovered dash is about to be replaced
-      const n = expanded ? SHOW_EXPANDED : SHOW;
-      const html = kind === 'mappers'
-        ? renderMappers(data.mappers, n, rankOn)
-        : renderMaps(data.maps, n, rankOn);
-      const more = data[kind].length > SHOW
-        ? `<button type="button" class="osm-more">${expanded ? 'show less' : 'show more'}</button>`
-        : '<span></span>';
+      const rows = peek(ruleset, day, type);
+      if (!rows) return false;
+      const data = sortRows(rows);
+      const html = type === 'mappers'
+        ? renderMappers(data, n)
+        : renderMaps(data, n);
+
+      const more = expanded[view]
+        ? `<button type="button" class="osm-more" title="Open the full list on stats.osuck.net">see more <span class="fas fa-external-link-alt"></span></button>`
+        : `<button type="button" class="osm-more" title="Show 20 rows">see more</button>`;
       panel.innerHTML = (html || '<div class="osm-msg">No data.</div>') +
         `<div class="osm-footer">${more}` +
-        `<a class="osm-credit" href="${creditUrl}" target="_blank" rel="noopener" ` +
-        `title="Playcounts of ${prettyDay(day)} (full UTC day), from stats.osuck.net by ck">` +
-        `${prettyDay(day)} · data by osuck<span class="fas fa-external-link-alt"></span></a></div>`;
+        `<span class="osm-credit" ` +
+        `title="Playcounts of ${day} - click to switch">` +
+        `stats.osuck.net - ${day}</span></div>`;
       return true;
     };
 
     // stale-while-revalidate: show whatever is cached immediately, refresh in the background if expired
     const hadCache = show();
-    if (!hadCache) panel.innerHTML = '<div class="osm-msg">Loading…</div>';
+    if (!hadCache) panel.innerHTML = '<div class="osm-msg">Loading…</div>' + skel(n);
 
     try {
-      if (!dayFresh(ruleset, day)) {
-        await getDay(ruleset, day);
+      if (!typeFresh(ruleset, day, type)) {
+        await fetchOne(modeOf(ruleset), type, day);
         if (token !== renderToken) return;
         show();
       }
     } catch (e) {
       if (token === renderToken && !hadCache)
         panel.innerHTML = `<div class="osm-msg">stats.osuck.net unavailable (${esc(e.message)})</div>`;
-      return;
     }
-
-    // day before, for ▲▼. Older days (for "same rank for N days") are only loaded when a dash is hovered.
-    // Finished days never change, so each one is downloaded once and kept for KEEP_DAYS.
-    try {
-      if (!dayFresh(ruleset, back(1))) {
-        await getDay(ruleset, back(1));
-        if (token === renderToken) show();
-      }
-    } catch (e) { /* rank changes are optional */ }
   }
 
   // warm the cache of a ruleset when its icon is hovered, so the click is instant
   function prefetch(ruleset) {
-    if (view === 'popular' || dayFresh(ruleset, shownDay())) return;
-    getDay(ruleset, shownDay()).catch(() => {});
+    const day = dayFlip ? 'yesterday' : 'today';
+    const type = typeOf(view);
+    if (view === 'popular' || typeFresh(ruleset, day, type)) return;
+    fetchOne(modeOf(ruleset), type, day).catch(() => { });
   }
 
   function setup() {
@@ -481,18 +334,21 @@
     const panel = document.createElement('div');
     panel.className = 'user-home__beatmapsets osm-panel';
     toggle.after(panel);
-    panel.addEventListener('mouseover', (e) => {
-      const dash = e.target.closest('.osm-same');
-      if (dash && dash !== hovered) onDashHover(dash, panel);
-    });
-    panel.addEventListener('mouseout', (e) => {
-      const dash = e.target.closest('.osm-same');
-      if (dash && !dash.contains(e.relatedTarget)) onDashLeave();
-    });
     panel.addEventListener('click', (e) => {
-      if (!e.target.closest('.osm-more')) return;
-      e.preventDefault();
-      expanded = !expanded;
+      const more = e.target.closest('.osm-more');
+      if (more) {
+        e.preventDefault();
+        if (!expanded[view]) {
+          expanded[view] = true;
+          render(root);
+          return;
+        }
+        window.open(OSUCK_URL, '_blank', 'noopener');
+        return;
+      }
+      if (!e.target.closest('.osm-credit')) return;
+      // click the date: switch the shown day between current and yesterday (?d=yesterday)
+      dayFlip = !dayFlip;
       render(root);
     });
 
