@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         osu! Most Played / Top Mappers
 // @namespace    osu-most-played
-// @version      1.6.0
+// @version      1.6.1
 // @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with playcounts from stats.osuck.net (yesterday by default; click the date to see today)
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -27,7 +27,7 @@
   const CACHE_MS = 60 * 60 * 1000;        // the shown day is re-checked every hour
   const MIN_GAP_MS = 1000;                // at least 1s between two requests to the API (it answers 429 to bursts)
   const BASE = 'https://stats.osuck.net/3280cd38-d1e1-4a9a-9037-a25cf48be852';
-  const OSUCK_URL = 'https://stats.osuck.net/beatmaps#table'; // "show more" opens the full list here
+  const OSUCK_URL = 'https://stats.osuck.net/beatmaps'; // "see more ↗" opens the full list here
   const TITLE = 'Beatmaps & Mappers';     // replaces "Popular Beatmaps"
 
   // osu-web ruleset -> API mode (API modes: 'osu' | 'catch' | 'mania' | 'taiko')
@@ -233,10 +233,21 @@
       .osm-more { border:0; background:none; padding:0; cursor:pointer; color:hsl(var(--hsl-l1, 200 100% 70%)); font:inherit; }
       .osm-more .fas { font-size:9px; margin-left:3px; }
       .osm-more:hover { text-decoration:underline; }
+      .osm-sep { margin:0 6px; opacity:.5; }
       .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; cursor:pointer; }
       .osm-credit:hover { opacity:1; }
     `;
     document.head.appendChild(st);
+  }
+
+  // full list on osuck, on the open tab (playcount / mappers) and mode
+  function osuckUrl(ruleset) {
+    const params = new URLSearchParams();
+    if (view === 'mappers') params.set('t', 'mappers');
+    const mode = modeOf(ruleset);
+    if (mode !== 'osu') params.set('m', mode);
+    const qs = params.toString();
+    return OSUCK_URL + (qs ? '?' + qs : '') + '#table';
   }
 
   function activeRuleset(root) {
@@ -271,11 +282,17 @@
         ? renderMappers(data, n)
         : renderMaps(data, n);
 
-      const more = expanded[view]
-        ? `<button type="button" class="osm-more" title="Open the full list on stats.osuck.net">see more <span class="fas fa-external-link-alt"></span></button>`
-        : `<button type="button" class="osm-more" title="Show 20 rows">see more</button>`;
+      // see more: expand to 20 rows if there are more rows than shown, else open the full list on osuck.
+      // Once expanded: "see less" collapses back, "see more ↗" opens the full list.
+      const btn = (action, label, title) =>
+        `<button type="button" class="osm-more" data-action="${action}" title="${title}">${label}</button>`;
+      const openBtn = btn('open', 'see more <span class="fas fa-external-link-alt"></span>', 'Open the full list on stats.osuck.net');
+      let more;
+      if (expanded[view]) more = btn('collapse', 'see less', `Back to ${SHOW} rows`) + '<span class="osm-sep">·</span>' + openBtn;
+      else if (data.length > SHOW) more = btn('expand', 'see more', `Show ${SHOW_MORE} rows`);
+      else more = openBtn;
       panel.innerHTML = (html || '<div class="osm-msg">No data.</div>') +
-        `<div class="osm-footer">${more}` +
+        `<div class="osm-footer"><span>${more}</span>` +
         `<span class="osm-credit" ` +
         `title="Playcounts of ${day} - click to switch">` +
         `stats.osuck.net - ${day}</span></div>`;
@@ -338,12 +355,13 @@
       const more = e.target.closest('.osm-more');
       if (more) {
         e.preventDefault();
-        if (!expanded[view]) {
-          expanded[view] = true;
+        const action = more.dataset.action;
+        if (action === 'expand' || action === 'collapse') {
+          expanded[view] = action === 'expand';
           render(root);
-          return;
+        } else {
+          window.open(osuckUrl(activeRuleset(root)), '_blank', 'noopener');
         }
-        window.open(OSUCK_URL, '_blank', 'noopener');
         return;
       }
       if (!e.target.closest('.osm-credit')) return;
