@@ -2,6 +2,8 @@
 
 Adds most played beatmaps and top mappers to the osu! home page.
 
+<img src="screenshots/playcount.png" width="330"> <img src="screenshots/mappers.png" width="330">
+
 [![Install](https://img.shields.io/badge/install-userscript-ff66aa)](https://raw.githubusercontent.com/Sotarks/osu-most-played/main/osu-most-played.user.js)
 
 ## Install

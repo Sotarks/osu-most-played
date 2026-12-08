@@ -3,8 +3,8 @@
 // @namespace    osu-most-played
 // @author       Sotarks
 // @icon         https://osu.ppy.sh/favicon.ico
-// @version      1.6.2
-// @description  Adds a Popular / Most played / Mappers toggle to the osu! home page, with playcounts from stats.osuck.net (yesterday by default; click the date to see today)
+// @version      1.6.3
+// @description  Adds a favourites / playcount / mappers toggle to the osu! home page, with playcounts from stats.osuck.net (yesterday by default; click the date to see today)
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
