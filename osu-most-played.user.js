@@ -3,8 +3,8 @@
 // @namespace    osu-most-played
 // @author       Sotarks
 // @icon         https://osu.ppy.sh/favicon.ico
-// @version      1.6.5
-// @description  Replaces the osu! home "Popular Beatmaps" with the most played maps and top mappers (data by stats.osuck.net).
+// @version      1.6.6
+// @description  Replaces the osu! home "Popular Beatmaps" with the most played maps and top mappers (data by stats.osuck.net), and adds a game mode filter to "New Ranked Beatmaps".
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -238,6 +238,8 @@
       .osm-sep { margin:0 6px; opacity:.5; }
       .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; cursor:pointer; }
       .osm-credit:hover { opacity:1; }
+      .osm-new-on > .user-home-beatmapset { display:none !important; }
+      .osm-new-list > .osm-skel { margin:0 0 6px; }
     `;
     document.head.appendChild(st);
   }
@@ -325,6 +327,142 @@
     fetchOne(modeOf(ruleset), type, day).catch(() => { });
   }
 
+  // ---------- New Ranked Beatmaps: game mode filter ----------
+  // Data from osu-web's own beatmap search (same origin, the user's session): latest ranked sets
+  // that have at least one difficulty of the chosen mode.
+  const NEW_SHOW = 5;
+  const NEW_CACHE_MS = 5 * 60 * 1000;
+  const RULESET_IDS = { osu: 0, taiko: 1, fruits: 2, mania: 3 };
+  const RULESET_NAMES = { osu: 'osu!', taiko: 'osu!taiko', fruits: 'osu!catch', mania: 'osu!mania' };
+  let newRuleset = null;  // chosen mode; starts on the account's default mode
+
+  const newKey = (ruleset) => `${PREFIX}new:${ruleset}`;
+  const newPeek = (ruleset) => (GM_getValue(newKey(ruleset), null) || {}).d || null;
+  const newFresh = (ruleset) => { const c = GM_getValue(newKey(ruleset), null); return !!c && Date.now() - c.t < NEW_CACHE_MS; };
+
+  function fetchNew(ruleset) {
+    const key = newKey(ruleset);
+    if (newFresh(ruleset)) return Promise.resolve(newPeek(ruleset));
+    if (inflight.has(key)) return inflight.get(key);
+    const p = (async () => {
+      const r = await fetch(`/beatmapsets/search?m=${RULESET_IDS[ruleset]}&s=ranked`, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const json = await r.json();
+      const d = (json.beatmapsets || [])
+        .filter((b) => (b.beatmaps || []).some((m) => m.mode === ruleset))
+        .slice(0, NEW_SHOW)
+        .map((b) => ({
+          id: b.id, title: b.title, artist: b.artist, creator: b.creator, userId: b.user_id,
+          ranked: b.ranked_date, nsfw: !!b.nsfw,
+          modes: Object.keys(RULESET_IDS).filter((k) => (b.beatmaps || []).some((m) => m.mode === k)),
+          cover: b.covers && b.covers.list, cover2x: b.covers && b.covers['list@2x'],
+        }));
+      GM_setValue(key, { t: Date.now(), d });
+      return d;
+    })().finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  function timeAgo(iso) {
+    const min = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000));
+    if (min < 1) return 'just now';
+    if (min < 90) return `${min} minute${min === 1 ? '' : 's'} ago`;
+    const h = Math.round(min / 60);
+    if (h < 36) return `${h} hours ago`;
+    const d = Math.round(h / 24);
+    return `${d} day${d === 1 ? '' : 's'} ago`;
+  }
+
+  function newCard(b) {
+    let bg = `--bg-default: var(--bg-default-${b.id % 6});`;
+    if (b.cover && !b.nsfw) bg += ` --bg: url('${b.cover}'); --bg-2x: url('${b.cover2x || b.cover}');`;
+    const icons = b.modes.map((m) =>
+      `<div class="user-home-beatmapset__playmode-icon" title="${RULESET_NAMES[m]}"><span class="fal fa-extra-mode-${m}"></span></div>`).join('');
+    return `
+      <a class="user-home-beatmapset" href="/beatmapsets/${b.id}">
+        <div class="beatmapset-cover beatmapset-cover--home" style="${bg}"></div>
+        <div class="user-home-beatmapset__meta">
+          <div class="user-home-beatmapset__title-container">${icons}
+            <div class="user-home-beatmapset__title u-ellipsis-overflow">${esc(b.title)}</div>
+          </div>
+          <div class="user-home-beatmapset__artist u-ellipsis-overflow">${esc(b.artist)}</div>
+          <div class="user-home-beatmapset__creator u-ellipsis-overflow">
+            by <span class="js-usercard" data-user-id="${+b.userId}">${esc(b.creator)}</span>
+            <span class="user-home-beatmapset__playcount"><time datetime="${esc(b.ranked)}" title="${esc(new Date(b.ranked).toLocaleString())}">${timeAgo(b.ranked)}</time></span>
+          </div>
+        </div>
+        <div class="user-home-beatmapset__chevron"><i class="fas fa-chevron-right"></i></div>
+      </a>`;
+  }
+
+  let newToken = 0;
+  async function renderNew(box) {
+    const ruleset = newRuleset;
+    const token = ++newToken;
+    const header = box.previousElementSibling;
+    header.querySelectorAll('.osm-new-ruleset').forEach((b) => b.classList.toggle('game-mode-link--active', b.dataset.ruleset === ruleset));
+    const seeMore = box.querySelector(':scope > a:not(.user-home-beatmapset)');
+    if (seeMore) seeMore.href = `/beatmapsets?m=${RULESET_IDS[ruleset]}&s=ranked`;
+    const list = box.querySelector('.osm-new-list');
+
+    const show = () => {
+      const d = newPeek(ruleset);
+      if (!d) return false;
+      list.innerHTML = d.length ? d.map(newCard).join('') : '<div class="osm-msg">No recent ranked maps.</div>';
+      box.classList.add('osm-new-on');
+      return true;
+    };
+    const hadCache = show();
+    if (!hadCache) { list.innerHTML = skel(NEW_SHOW); box.classList.add('osm-new-on'); }
+    try {
+      if (!newFresh(ruleset)) {
+        await fetchNew(ruleset);
+        if (token === newToken) show();
+      }
+    } catch (e) {
+      // search unavailable: fall back to the native (all modes) list
+      if (token === newToken && !hadCache) { list.innerHTML = ''; box.classList.remove('osm-new-on'); }
+    }
+  }
+
+  // popularRoot: the "Popular Beatmaps" block. "New Ranked Beatmaps" is the list right before it.
+  function setupNew(popularRoot) {
+    const box = popularRoot.previousElementSibling;
+    const header = box && box.previousElementSibling;
+    if (!box || !header || !box.classList.contains('user-home__beatmapsets') || !header.classList.contains('user-home__beatmap-list-header')) return;
+    // remove our elements left in a Turbolinks cached copy of the page
+    header.querySelectorAll('.osm-new-modes').forEach((el) => el.remove());
+    box.querySelectorAll('.osm-new-list').forEach((el) => el.remove());
+    box.classList.remove('osm-new-on');
+
+    if (!newRuleset) newRuleset = activeRuleset(popularRoot); // account default mode
+    const ul = document.createElement('ul');
+    ul.className = 'game-mode game-mode--inline osm-new-modes';
+    ul.innerHTML = Object.keys(RULESET_IDS).map((r) =>
+      `<li><button type="button" class="game-mode-link game-mode-link--inherit-size game-mode-link--button osm-new-ruleset" data-ruleset="${r}" title="${RULESET_NAMES[r]}"><span class="fal fa-extra-mode-${r}"></span></button></li>`).join('');
+    header.appendChild(ul);
+    ul.addEventListener('click', (e) => {
+      const b = e.target.closest('.osm-new-ruleset');
+      if (!b) return;
+      e.preventDefault();
+      newRuleset = b.dataset.ruleset;
+      renderNew(box);
+    });
+    ul.addEventListener('mouseover', (e) => {
+      const b = e.target.closest('.osm-new-ruleset');
+      if (b && !newFresh(b.dataset.ruleset)) fetchNew(b.dataset.ruleset).catch(() => { });
+    });
+
+    const list = document.createElement('div');
+    list.className = 'osm-new-list';
+    box.prepend(list);
+    renderNew(box);
+  }
+
   // roots we attached listeners to. Turbolinks restores cached copies of the page (back button),
   // which still contain our elements but not our listeners, so a DOM marker is not enough.
   const done = new WeakSet();
@@ -387,6 +525,7 @@
     });
 
     render(root);
+    setupNew(root);
   }
 
   // osu-web navigates with Turbolinks (no full reload), so the script stays loaded on every page.
