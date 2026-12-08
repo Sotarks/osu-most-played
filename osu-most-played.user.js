@@ -3,7 +3,7 @@
 // @namespace    osu-most-played
 // @author       Sotarks
 // @icon         https://osu.ppy.sh/favicon.ico
-// @version      1.6.4
+// @version      1.6.5
 // @description  Replaces the osu! home "Popular Beatmaps" with the most played maps and top mappers (data by stats.osuck.net).
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -325,10 +325,14 @@
     fetchOne(modeOf(ruleset), type, day).catch(() => { });
   }
 
+  // roots we attached listeners to. Turbolinks restores cached copies of the page (back button),
+  // which still contain our elements but not our listeners, so a DOM marker is not enough.
+  const done = new WeakSet();
   function setup() {
     const root = document.querySelector('.js-popular-beatmapsets');
-    if (!root || root.dataset.osm) return;
-    root.dataset.osm = '1';
+    if (!root || done.has(root)) return;
+    done.add(root);
+    root.querySelectorAll('.osm-toggle, .osm-panel').forEach((el) => el.remove());
     injectStyle();
     pruneCache();
 
@@ -397,5 +401,6 @@
 
   check();
   document.addEventListener('turbolinks:load', check);
-  new MutationObserver(check).observe(document.body, { childList: true, subtree: true });
+  // observe <html>, not <body>: Turbolinks swaps the whole body on navigation
+  new MutationObserver(check).observe(document.documentElement, { childList: true, subtree: true });
 })();
