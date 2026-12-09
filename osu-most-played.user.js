@@ -3,7 +3,7 @@
 // @namespace    osu-most-played
 // @author       Sotarks
 // @icon         https://osu.ppy.sh/favicon.ico
-// @version      1.6.6
+// @version      1.7.0
 // @description  Replaces the osu! home "Popular Beatmaps" with the most played maps and top mappers (data by stats.osuck.net), and adds a game mode filter to "New Ranked Beatmaps".
 // @match        https://osu.ppy.sh/*
 // @grant        GM_xmlhttpRequest
@@ -75,7 +75,9 @@
     if (!Array.isArray(rows)) throw new Error('unexpected API format');
     if (type === 'mappers')
       return rows.map((r) => ({ id: +r[0], name: r[1], diffs: +r[2], plays: +r[3] }));
-    return rows.map((r) => ({ id: +r[0], title: r[1], creator: r[2], plays: +r[3] }));
+    // shortcut: the JSON API has no featured artist column yet; r[5] is where osuck's HTML page puts it (1/0).
+    // Update the index once ck adds it to the API.
+    return rows.map((r) => ({ id: +r[0], title: r[1], creator: r[2], plays: +r[3], fa: +r[5] === 1 }));
   }
 
   // ---------- Cache (one entry per API mode and per day) ----------
@@ -102,11 +104,26 @@
     return !!c && c.stamp === dayStamp(day) && Date.now() - c.t < CACHE_MS;
   }
 
-  // delete the legacy osuck cache and old date-based cache keys (the cache is
-  // now keyed by today/yesterday, not by date)
+  // ---------- Rank history (for ▲ / ▼ / NEW / –) ----------
+  // shortcut: the API only serves today/yesterday, so the day before comes from the user's own past visits
+  // (complete days only). No arrows until the home page was opened two days in a row.
+  // Replace with an API request once ck adds a date parameter.
+  const RANK_DAYS = 7;
+  const rankKey = (mode, type, date) => `${PREFIX}rank:${mode}:${type}:${date}`;
+  const prevDate = (date) => new Date(Date.parse(date) - 864e5).toISOString().slice(0, 10);
+
+  // Map(id -> rank) of the day before the shown one, or null if that day was never cached
+  function prevRanks(mode, type, day) {
+    const ids = GM_getValue(rankKey(mode, type, prevDate(dayStamp(day))), null);
+    return ids ? new Map(ids.map((id, i) => [id, i])) : null;
+  }
+
+  // delete the legacy osuck cache, old date-based cache keys and rank history older than RANK_DAYS
   function pruneCache() {
+    const oldest = new Date(Date.now() - RANK_DAYS * 864e5).toISOString().slice(0, 10);
     for (const k of GM_listValues()) {
-      if (k.startsWith(PREFIX)) continue;
+      const rank = k.startsWith(PREFIX + 'rank:');
+      if (k.startsWith(PREFIX) && !(rank && k.slice(-10) < oldest)) continue;
       GM_deleteValue(k);
     }
   }
@@ -134,6 +151,7 @@
         d = parseData(type, JSON.parse(await apiPost(url)));
       }
       GM_setValue(key, { t: Date.now(), stamp, d });
+      if (day === 'yesterday') GM_setValue(rankKey(mode, type, stamp), sortRows(d).map((r) => r.id));
       return d;
     })().finally(() => inflight.delete(key));
 
@@ -163,7 +181,18 @@
     return i < 0 ? { artist: '', title: full } : { artist: full.slice(0, i), title: full.slice(i + 3) };
   }
 
-  function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0 }) {
+  // ▲3 / ▼2 / NEW / – compared with the day before (nothing if that day isn't known)
+  function deltaHtml(id, rank, prev) {
+    if (!prev) return '';
+    const p = prev.get(id);
+    if (p === undefined) return '<span class="osm-delta osm-new" title="Not in the previous day\'s list">NEW</span>';
+    const d = p - rank;
+    if (d > 0) return `<span class="osm-delta osm-up" title="Day before: #${p + 1}">▲${d}</span>`;
+    if (d < 0) return `<span class="osm-delta osm-down" title="Day before: #${p + 1}">▼${-d}</span>`;
+    return '<span class="osm-delta osm-same" title="Same rank as the day before">–</span>';
+  }
+
+  function card({ href, cover, cover2x, coverClass = '', title, sub, by, count, coverId = 0, delta = '' }) {
     const bg = `--bg-default: var(--bg-default-${coverId % 6}); --bg: url('${cover}'); --bg-2x: url('${cover2x || cover}');`;
     return `
       <a class="user-home-beatmapset" href="${href}">
@@ -176,28 +205,30 @@
           <div class="user-home-beatmapset__creator u-ellipsis-overflow">
             ${by}
             <span class="user-home-beatmapset__playcount"><span class="fas fa-play"></span> ${fmt(count)}</span>
+            ${delta}
           </div>
         </div>
         <div class="user-home-beatmapset__chevron"><i class="fas fa-chevron-right"></i></div>
       </a>`;
   }
 
-  function renderMaps(maps, n) {
-    return maps.slice(0, n).map((m) => {
+  function renderMaps(maps, n, prev) {
+    return maps.slice(0, n).map((m, i) => {
       const { artist, title } = splitTitle(m.title);
       const c = `https://assets.ppy.sh/beatmaps/${m.id}/covers/list`;
       return card({
         href: `/beatmapsets/${m.id}`,
         cover: `${c}.jpg`, cover2x: `${c}@2x.jpg`, coverId: m.id,
-        title: esc(title),
+        title: (m.fa ? '<span class="osm-fa" title="Featured Artist">FA</span>' : '') + esc(title),
         sub: artist,
         by: `by <span>${esc(m.creator)}</span>`,
         count: m.plays,
+        delta: deltaHtml(m.id, i, prev),
       });
     }).join('');
   }
 
-  function renderMappers(mappers, n) {
+  function renderMappers(mappers, n, prev) {
     return mappers.slice(0, n).map((u, i) => card({
       href: `/users/${u.id}`,
       cover: `https://a.ppy.sh/${u.id}`, coverClass: 'osm-avatar', coverId: u.id,
@@ -205,6 +236,7 @@
       sub: `#${i + 1}`,
       by: `<span>${fmt(u.diffs)} diffs</span>`,
       count: u.plays,
+      delta: deltaHtml(u.id, i, prev),
     })).join('');
   }
 
@@ -238,6 +270,10 @@
       .osm-sep { margin:0 6px; opacity:.5; }
       .osm-credit { font-size:11px; opacity:.6; white-space:nowrap; cursor:pointer; }
       .osm-credit:hover { opacity:1; }
+      .osm-fa { display:inline-block; margin-right:4px; padding:0 4px; border-radius:4px; font-size:10px; line-height:14px;
+        vertical-align:middle; background:#7ad0f5; color:#10232b; font-weight:700; }
+      .osm-delta { margin-left:6px; font-size:10px; font-weight:700; }
+      .osm-up { color:#8fe86b; } .osm-down { color:#ff7a7a; } .osm-new { color:#ffd966; } .osm-same { opacity:.45; }
       .osm-new-on > .user-home-beatmapset { display:none !important; }
       .osm-new-list > .osm-skel { margin:0 0 6px; }
     `;
@@ -282,9 +318,10 @@
       const rows = peek(ruleset, day, type);
       if (!rows) return false;
       const data = sortRows(rows);
+      const prev = prevRanks(modeOf(ruleset), type, day);
       const html = type === 'mappers'
-        ? renderMappers(data, n)
-        : renderMaps(data, n);
+        ? renderMappers(data, n, prev)
+        : renderMaps(data, n, prev);
 
       // see more: expand to 20 rows if there are more rows than shown, else open the full list on osuck.
       // Once expanded: "see less" collapses back, "see more ↗" opens the full list.
@@ -465,16 +502,21 @@
 
   // roots we attached listeners to. Turbolinks restores cached copies of the page (back button),
   // which still contain our elements but not our listeners, so a DOM marker is not enough.
-  const done = new WeakSet();
+  // Track our live panel, not the root: if the root is kept but our elements were dropped
+  // (or copied without listeners), the panel isn't ours anymore and everything is set up again.
+  const done = new WeakSet();    // roots with our listeners
+  const panels = new WeakSet();  // panels created by this script instance
   function setup() {
     const root = document.querySelector('.js-popular-beatmapsets');
-    if (!root || done.has(root)) return;
-    done.add(root);
+    if (!root) return;
+    const current = root.querySelector('.osm-panel');
+    if (current && panels.has(current)) return;
+    const header = root.querySelector('.user-home__beatmap-list-header');
+    if (!header) return;
     root.querySelectorAll('.osm-toggle, .osm-panel').forEach((el) => el.remove());
     injectStyle();
     pruneCache();
 
-    const header = root.querySelector('.user-home__beatmap-list-header');
     // rename the title (the only non-empty text node of the h3)
     const titleNode = [...header.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim());
     if (titleNode) titleNode.textContent = ' ' + TITLE + ' ';
@@ -514,15 +556,20 @@
       render(root);
     });
 
-    root.addEventListener('mouseover', (e) => {
-      const b = e.target.closest('.js-popular-beatmapsets-ruleset');
-      if (b) prefetch(b.dataset.popularRuleset);
-    });
+    panels.add(panel);
 
-    // re-render when the native ruleset icons are clicked (after their own handler)
-    root.addEventListener('click', (e) => {
-      if (e.target.closest('.js-popular-beatmapsets-ruleset') && view !== 'popular') setTimeout(() => render(root), 0);
-    });
+    if (!done.has(root)) {
+      done.add(root);
+      root.addEventListener('mouseover', (e) => {
+        const b = e.target.closest('.js-popular-beatmapsets-ruleset');
+        if (b) prefetch(b.dataset.popularRuleset);
+      });
+
+      // re-render when the native ruleset icons are clicked (after their own handler)
+      root.addEventListener('click', (e) => {
+        if (e.target.closest('.js-popular-beatmapsets-ruleset') && view !== 'popular') setTimeout(() => render(root), 0);
+      });
+    }
 
     render(root);
     setupNew(root);
